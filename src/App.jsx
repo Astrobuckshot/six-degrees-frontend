@@ -160,6 +160,15 @@ function extractYear(dateStr) {
   return match ? match[1] : null
 }
 
+// Family-type connections (sibling, married, child, ...) are lasting
+// relationships, not dated events. A few of them still carry a leftover
+// show-appearance date in the database; the year is hidden for them here
+// so "sibling (1970)" never shows. The stored dates are not touched.
+const FAMILY_TYPES = new Set([
+  'married (past or present)', 'sibling', 'child', 'parent/guardian',
+  'family', 'cousin', 'relationship (past or present)'
+])
+
 const GENERIC_CONTEXTS = new Set([
   'family', 'government', 'business', 'musician', 'artist',
   'author', 'comedian', 'director', 'philosopher', 'producer',
@@ -274,7 +283,7 @@ function PathResult({ path, loading, error, searched }) {
               const prev = positions[idx]
               const step = path[idx + 1]
               const delay = (idx + 1) * REVEAL_STEP_SECONDS + 0.15
-              const year = extractYear(step.date)
+              const year = FAMILY_TYPES.has(step.connectionType) ? null : extractYear(step.date)
               const displayContext = cleanContext(step.context)
               const label =
                 step.connectionType +
