@@ -74,6 +74,22 @@
 // exact match(es) moved to the front and de-duplicated by id. This
 // guarantees that typing a person's real name in full always surfaces
 // them, regardless of how many unrelated people share a word with it.
+//
+// UPDATE: initialed names are now findable however they are typed. Names
+// are stored in different styles - "J. J. Watt" (dots and spaces),
+// "J.R.R. Tolkien" (dots, no spaces), "JD Vance" / "DJ Khaled" (joined
+// capitals) - and a plain substring match treated each style as a
+// different string, so "JJ Watt" never found "J. J. Watt", and "J.J.
+// Watt" never found "J. J. Watt" either. Stored names are NOT changed.
+// Instead the typed query is normalized: periods become spaces, and any
+// run of single letters ("J J", "J.J.", "J. R. R.") is joined into one
+// initials token ("JJ", "JRR"). Each short letters-only token (2-3
+// letters, e.g. "jj", "jd", "dj", "jrr") is then matched against every
+// storage style at once - joined ("jj"), dots ("j.j"), dots + spaces
+// ("j. j"), and spaces ("j j") - so all of "JJ Watt", "J J Watt",
+// "J.J. Watt" and "J. J. Watt" find the same person, and the same goes
+// for every other initialed name. The exact-match query below gets the
+// same treatment, so a fully typed initialed name is always surfaced.
 
 // Strips diacritics (accent marks) from a string using the same
 // decomposition approach as Postgres's unaccent(): NFD normalization
@@ -81,7 +97,88 @@
 // combining-accent character, then the accent characters are removed,
 // leaving just the base letters.
 function stripAccents(str) {
-  return str.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  return str.normalize('NFD').replace(/[̀-ͯ]/g, '');
+}
+
+// Turns the typed query into search tokens. Periods count as word breaks
+// ("J.J.Watt" -> "J J Watt"), then any run of consecutive single letters is
+// joined into one token ("J J" -> "JJ", "J R R" -> "JRR", "B o B" -> "BoB").
+// A lone single letter ("K" in "Robert K Brown") stays as it is.
+function buildTokens(rawQuery) {
+  const parts = stripAccents(rawQuery).replace(/\./g, ' ').split(/\s+/).filter(Boolean);
+  const tokens = [];
+  let run = [];
+  const flush = () => {
+    if (run.length) {
+      tokens.push(run.join(''));
+      run = [];
+    }
+  };
+  for (const p of parts) {
+    if (/^[A-Za-z]$/.test(p)) {
+      run.push(p);
+    } else {
+      flush();
+      tokens.push(p);
+    }
+  }
+  flush();
+  return tokens;
+}
+
+function unique(list) {
+  return [...new Set(list)];
+}
+
+// A short letters-only token might be initials. These are the ways initials
+// can be stored inside a name (used as substrings): "jj", "j.j", "j. j", "j j".
+function substringVariants(tok) {
+  if (!/^[A-Za-z]{2,3}$/.test(tok)) return [tok];
+  const l = tok.split('');
+  return unique([tok, l.join('.'), l.join('. '), l.join(' ')]);
+}
+
+// Same idea for the exact-match query, where the whole name must match, so
+// the trailing period variants ("j.j." in "J.J. Watt") are included too.
+function exactVariants(tok) {
+  if (/^[A-Za-z]$/.test(tok)) return [tok, `${tok}.`];
+  if (!/^[A-Za-z]{2,3}$/.test(tok)) return [tok];
+  const l = tok.split('');
+  return unique([
+    tok,
+    `${l.join('.')}.`,
+    l.join('.'),
+    `${l.join('. ')}.`,
+    l.join('. '),
+    l.join(' '),
+  ]);
+}
+
+// PostgREST filter for the substring search: every token must match, and a
+// token that could be initials may match any of its stored styles.
+function buildAndConditions(tokens) {
+  return tokens
+    .map((tok) => {
+      const variants = substringVariants(tok).map(
+        (v) => `name_unaccent.ilike.*${encodeURIComponent(v)}*`
+      );
+      return variants.length === 1 ? variants[0] : `or(${variants.join(',')})`;
+    })
+    .join(',');
+}
+
+// Every full-name spelling the exact-match query should accept (capped so
+// the URL stays short). The original typed text is always included first.
+function buildExactValues(trimmedQuery, tokens) {
+  let combos = [[]];
+  for (const tok of tokens) {
+    const next = [];
+    for (const c of combos) {
+      for (const v of exactVariants(tok)) next.push([...c, v]);
+    }
+    combos = next.slice(0, 100);
+  }
+  return unique([stripAccents(trimmedQuery), ...combos.map((c) => c.join(' '))]);
 }
 
 export default async function handler(req, res) {
@@ -95,28 +192,28 @@ export default async function handler(req, res) {
   const SUPABASE_KEY = process.env.SUPABASE_KEY;
 
   const trimmedQuery = q.trim();
-  const unaccentedQuery = stripAccents(trimmedQuery);
 
-  // Split on whitespace, drop empty tokens (handles extra spaces), and
-  // require every token to appear somewhere in the name (order-independent).
-  // Each word also has its accents stripped so it matches name_unaccent
-  // correctly regardless of whether the typed word itself has accents.
-  const words = trimmedQuery.split(/\s+/).filter(Boolean).map(stripAccents);
+  // Accent-stripped, period-normalized words (initial runs joined).
+  const tokens = buildTokens(trimmedQuery);
+  if (tokens.length === 0) {
+    return res.status(200).json({ matches: [] });
+  }
 
-  const andConditions = words
-    .map((w) => `name_unaccent.ilike.*${encodeURIComponent(w)}*`)
-    .join(',');
+  // Require every token to appear somewhere in the name (order-independent);
+  // tokens that could be initials also match the dotted/spaced storage styles.
+  const andConditions = buildAndConditions(tokens);
 
   const substringUrl = `${SUPABASE_URL}/rest/v1/people_with_connections?select=id,name,fame_score,descriptor&and=(${andConditions})&order=fame_score.desc.nullslast&limit=10`;
 
-  // Exact match (case/accent-insensitive) on the whole typed query -
+  // Exact match (case/accent-insensitive) on the whole typed query, in each
+  // way initials might be stored -
   // always fetched regardless of fame_score, so a real person never
   // gets buried under more-famous people who merely share a word with
-  // their name. No `limit` needed in practice (names aren't unique
-  // across the table, but collisions here are rare and all genuinely
-  // relevant), though a small cap keeps the response bounded just in
-  // case.
-  const exactUrl = `${SUPABASE_URL}/rest/v1/people_with_connections?select=id,name,fame_score,descriptor&name_unaccent=ilike.${encodeURIComponent(unaccentedQuery)}&limit=5`;
+  // their name. A small cap keeps the response bounded just in case.
+  const exactConditions = buildExactValues(trimmedQuery, tokens)
+    .map((v) => `name_unaccent.ilike.${encodeURIComponent(v)}`)
+    .join(',');
+  const exactUrl = `${SUPABASE_URL}/rest/v1/people_with_connections?select=id,name,fame_score,descriptor&or=(${exactConditions})&order=fame_score.desc.nullslast&limit=5`;
 
   const headers = {
     apikey: SUPABASE_KEY,
