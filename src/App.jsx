@@ -17,6 +17,8 @@ function PersonSearchBox({ label, selectedPerson, onSelect }) {
   const [query, setQuery] = useState('')
   const [matches, setMatches] = useState([])
   const [loading, setLoading] = useState(false)
+  const [searchFailed, setSearchFailed] = useState(false)
+  const latestSearch = useRef(0)
   const debounce = useDebouncedSearch()
 
   function handleChange(e) {
@@ -24,34 +26,65 @@ function PersonSearchBox({ label, selectedPerson, onSelect }) {
     setQuery(value)
 
     if (value.trim().length < 2) {
+      latestSearch.current += 1
       setMatches([])
+      setSearchFailed(false)
+      setLoading(false)
       return
     }
 
     debounce(async () => {
+      // Each search gets a number; if the person keeps typing, an older
+      // search that finishes late is ignored instead of overwriting the
+      // newer results.
+      const myNumber = ++latestSearch.current
       setLoading(true)
-      try {
-        const resp = await fetch(`/api/search-people?q=${encodeURIComponent(value)}`)
-        const data = await resp.json()
-        setMatches(data.matches || [])
-      } catch (err) {
-        console.error('Search failed:', err)
-      } finally {
-        setLoading(false)
+      setSearchFailed(false)
+
+      // One quiet retry: the database can be slow on a cold start and the
+      // first request may time out. A failed search must never look like
+      // "No matches found", so after the retry we say the search failed.
+      let found = null
+      for (let attempt = 0; attempt < 2 && found === null; attempt++) {
+        try {
+          const resp = await fetch(`/api/search-people?q=${encodeURIComponent(value)}`)
+          if (resp.ok) {
+            const data = await resp.json()
+            found = data.matches || []
+          }
+        } catch (err) {
+          console.error('Search failed:', err)
+        }
+        if (found === null && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 700))
+          if (myNumber !== latestSearch.current) return
+        }
       }
+
+      if (myNumber !== latestSearch.current) return
+      if (found === null) {
+        setSearchFailed(true)
+      } else {
+        setMatches(found)
+      }
+      setLoading(false)
     })
   }
 
   function handleSelect(person) {
+    latestSearch.current += 1
     onSelect(person)
     setQuery('')
     setMatches([])
+    setSearchFailed(false)
   }
 
   function handleClear() {
+    latestSearch.current += 1
     onSelect(null)
     setQuery('')
     setMatches([])
+    setSearchFailed(false)
   }
 
   if (selectedPerson) {
@@ -99,7 +132,10 @@ function PersonSearchBox({ label, selectedPerson, onSelect }) {
           ))}
         </ul>
       )}
-      {!loading && query.trim().length >= 2 && matches.length === 0 && (
+      {!loading && searchFailed && query.trim().length >= 2 && (
+        <div className="search-status">Search is slow right now — please try again.</div>
+      )}
+      {!loading && !searchFailed && query.trim().length >= 2 && matches.length === 0 && (
         <div className="search-status">No matches found.</div>
       )}
     </div>
