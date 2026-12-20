@@ -90,6 +90,20 @@
 // "J.J. Watt" and "J. J. Watt" find the same person, and the same goes
 // for every other initialed name. The exact-match query below gets the
 // same treatment, so a fully typed initialed name is always surfaced.
+//
+// UPDATE: the exact-match query timed out for ordinary names that merely
+// contain short words. "jo el sonnier" has two 2-letter words, and each was
+// expanded into 6 initials spellings, so the exact-match filter grew to 36
+// case-insensitive patterns checked against every person (about 3 seconds on
+// the live database, over the 3 second limit for the site's key, so the
+// search box showed "Search is slow right now"). Now the exact-match query
+// always expands tokens that clearly look like initials: typed as separate
+// letters or with dots ("J. J.", "J.R.R.", "K"), or typed in capitals ("JJ",
+// "JD", "DJ", "AJ"). Any OTHER short word (typed in normal or lower case,
+// like "jj", "jo", "el") is expanded only for the FIRST such word in the
+// query, so "jj watt" in lower case still works exactly as before (6 spellings)
+// while "jo el sonnier" expands just "jo" (6 patterns, not 36). The number of
+// exact-match patterns is also capped at 24.
 
 // Strips diacritics (accent marks) from a string using the same
 // decomposition approach as Postgres's unaccent(): NFD normalization
@@ -107,10 +121,14 @@ function stripAccents(str) {
 function buildTokens(rawQuery) {
   const parts = stripAccents(rawQuery).replace(/\./g, ' ').split(/\s+/).filter(Boolean);
   const tokens = [];
+  // Tokens that look like initials (see the exact-match UPDATE note above).
+  const initials = new Set();
   let run = [];
   const flush = () => {
     if (run.length) {
-      tokens.push(run.join(''));
+      const joined = run.join('');
+      tokens.push(joined);
+      initials.add(joined);
       run = [];
     }
   };
@@ -120,11 +138,17 @@ function buildTokens(rawQuery) {
     } else {
       flush();
       tokens.push(p);
+      if (/^[A-Z]{2,3}$/.test(p) && !ROMAN_SUFFIX.test(p)) initials.add(p);
     }
   }
   flush();
+  tokens.initials = initials;
   return tokens;
 }
+
+// Name suffixes like "III" are never stored as initials ("I. I. I."), so they
+// are never expanded in the exact-match query.
+const ROMAN_SUFFIX = /^(ii|iii|iv)$/i;
 
 function unique(list) {
   return [...new Set(list)];
@@ -171,12 +195,20 @@ function buildAndConditions(tokens) {
 // the URL stays short). The original typed text is always included first.
 function buildExactValues(trimmedQuery, tokens) {
   let combos = [[]];
+  let otherShortExpanded = false; // only one non-obvious short word is expanded
   for (const tok of tokens) {
+    const isInitials = tokens.initials && tokens.initials.has(tok);
+    let expand = isInitials;
+    if (!isInitials && !ROMAN_SUFFIX.test(tok) && /^[A-Za-z]{2,3}$/.test(tok) && !otherShortExpanded) {
+      expand = true;
+      otherShortExpanded = true;
+    }
     const next = [];
     for (const c of combos) {
-      for (const v of exactVariants(tok)) next.push([...c, v]);
+      const variants = expand ? exactVariants(tok) : [tok];
+      for (const v of variants) next.push([...c, v]);
     }
-    combos = next.slice(0, 100);
+    combos = next.slice(0, 24);
   }
   return unique([stripAccents(trimmedQuery), ...combos.map((c) => c.join(' '))]);
 }
