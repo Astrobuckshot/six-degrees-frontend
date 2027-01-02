@@ -105,6 +105,18 @@
 // while "jo el sonnier" expands just "jo" (6 patterns, not 36). The number of
 // exact-match patterns is also capped at 24.
 
+// UPDATE: wrestlers can now be found by an old ring name. The table
+// `person_aliases` (and its view `people_alias_search`, which only shows
+// people who have connections) holds each wrestler's other ring names, e.g.
+// "Brett Hart" finds Barry Horowitz. This is a third query run in parallel
+// with the two above. Name matches always come first: an exact name, then an
+// exact ring name, then name substrings, and ring-name substrings last. A
+// one-word ring name (e.g. "Scorpio") is only used when it is typed in full,
+// so a common word never pulls in a wrestler. The person is shown with their
+// normal name; the description gets "aka <ring name> -" in front so it is
+// clear why they matched. If this query fails for any reason it is ignored
+// and the search works exactly as before.
+//
 // Strips diacritics (accent marks) from a string using the same
 // decomposition approach as Postgres's unaccent(): NFD normalization
 // splits an accented character into its base letter plus a separate
@@ -180,11 +192,11 @@ function exactVariants(tok) {
 
 // PostgREST filter for the substring search: every token must match, and a
 // token that could be initials may match any of its stored styles.
-function buildAndConditions(tokens) {
+function buildAndConditions(tokens, column = 'name_unaccent') {
   return tokens
     .map((tok) => {
       const variants = substringVariants(tok).map(
-        (v) => `name_unaccent.ilike.*${encodeURIComponent(v)}*`
+        (v) => `${column}.ilike.*${encodeURIComponent(v)}*`
       );
       return variants.length === 1 ? variants[0] : `or(${variants.join(',')})`;
     })
@@ -247,15 +259,20 @@ export default async function handler(req, res) {
     .join(',');
   const exactUrl = `${SUPABASE_URL}/rest/v1/people_with_connections?select=id,name,fame_score,descriptor&or=(${exactConditions})&order=fame_score.desc.nullslast&limit=5`;
 
+  // Ring-name matches (same token rules, against alias_unaccent).
+  const aliasUrl = `${SUPABASE_URL}/rest/v1/people_alias_search?select=id,name,fame_score,descriptor,alias,alias_unaccent,is_single&and=(${buildAndConditions(tokens, 'alias_unaccent')})&order=fame_score.desc.nullslast&limit=20`;
+  const typedFull = tokens.join(' ').toLowerCase();
+
   const headers = {
     apikey: SUPABASE_KEY,
     Authorization: `Bearer ${SUPABASE_KEY}`,
   };
 
   try {
-    const [substringResp, exactResp] = await Promise.all([
+    const [substringResp, exactResp, aliasResp] = await Promise.all([
       fetch(substringUrl, { headers }),
       fetch(exactUrl, { headers }),
+      fetch(aliasUrl, { headers }).catch(() => null),
     ]);
 
     if (!substringResp.ok) {
@@ -272,15 +289,37 @@ export default async function handler(req, res) {
 
     // Exact matches first, then substring matches, de-duplicated by id
     // (a person can legitimately appear in both result sets).
+    // Ring-name matches: a failed query is ignored. One-word ring names count
+    // only when typed in full.
+    let aliasMatches = [];
+    if (aliasResp && aliasResp.ok) {
+      try {
+        const rows = await aliasResp.json();
+        aliasMatches = rows
+          .filter((r) => !r.is_single || stripAccents(r.alias_unaccent || '').replace(/\./g, ' ').trim() === typedFull)
+          .map((r) => ({
+            id: r.id,
+            name: r.name,
+            fame_score: r.fame_score,
+            descriptor: `aka ${r.alias} - ${r.descriptor || ''}`.trim(),
+            _exact: stripAccents(r.alias_unaccent || '').trim() === typedFull,
+          }));
+      } catch (e) {
+        aliasMatches = [];
+      }
+    }
+    const aliasExact = aliasMatches.filter((m) => m._exact);
+    const aliasLoose = aliasMatches.filter((m) => !m._exact);
+
     const seen = new Set();
     const matches = [];
-    for (const person of [...exactMatches, ...substringMatches]) {
+    for (const person of [...exactMatches, ...aliasExact, ...substringMatches, ...aliasLoose]) {
       if (seen.has(person.id)) continue;
       seen.add(person.id);
       matches.push(person);
     }
 
-    return res.status(200).json({ matches: matches.slice(0, 10) });
+    return res.status(200).json({ matches: matches.slice(0, 10).map(({ _exact, ...m }) => m) });
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
